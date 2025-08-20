@@ -1,0 +1,196 @@
+#include <WiFi.h>
+#include <BluetoothSerial.h>
+
+// ---------------- Wi-Fi Credentials ----------------
+const char* ssid = "ttf";
+const char* password = "sa63th74";
+
+// ---------------- Bluetooth ----------------
+BluetoothSerial SerialBT;
+char receivedChar;
+
+// ---------------- Motor Pins ----------------
+const int MR1 = 12; 
+const int MR2 = 14; 
+const int ML1 = 27;
+const int ML2 = 26;
+const int ENA = 32; // Right motor speed
+const int ENB = 33; // Left motor speed
+
+// ---------------- Landmine Sensor ----------------
+const int sensorPin = 34;
+int sensorState = 0;
+
+// ---------------- MQ-5 Gas Sensor ----------------
+const int gasPin = 35;
+const int redLed = 25;
+const int greenLed = 33;
+int gasValue = 0;
+int gasThreshold = 4200;
+
+// ---------------- Web Server ----------------
+WiFiServer server(80);
+
+void setup() {
+  Serial.begin(115200);
+  SerialBT.begin("Galaxy A14 5G");
+
+  // Motor pins
+  pinMode(MR1, OUTPUT);
+  pinMode(MR2, OUTPUT);
+  pinMode(ML1, OUTPUT);
+  pinMode(ML2, OUTPUT);
+  pinMode(ENA, OUTPUT);
+  pinMode(ENB, OUTPUT);
+  digitalWrite(ENA, HIGH); // full speed
+  digitalWrite(ENB, HIGH);
+
+  // Sensors
+  pinMode(sensorPin, INPUT);
+  pinMode(gasPin, INPUT);
+  pinMode(redLed, OUTPUT);
+  pinMode(greenLed, OUTPUT);
+  digitalWrite(redLed, LOW);
+  digitalWrite(greenLed, HIGH);
+
+  // Connect to Wi-Fi
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to Wi-Fi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  Serial.print("Connected! IP: ");
+  Serial.println(WiFi.localIP());
+
+  server.begin();
+}
+
+// ---------------- Motor Functions ----------------
+void Forward() {
+  digitalWrite(MR1, HIGH); digitalWrite(MR2, LOW);
+  digitalWrite(ML1, HIGH); digitalWrite(ML2, LOW);
+}
+
+void Backward() {
+  digitalWrite(MR1, LOW); digitalWrite(MR2, HIGH);
+  digitalWrite(ML1, LOW); digitalWrite(ML2, HIGH);
+}
+
+void Left() {
+  digitalWrite(MR1, LOW); digitalWrite(MR2, HIGH);
+  digitalWrite(ML1, HIGH); digitalWrite(ML2, LOW);
+}
+
+void Right() {
+  digitalWrite(MR1, HIGH); digitalWrite(MR2, LOW);
+  digitalWrite(ML1, LOW); digitalWrite(ML2, HIGH);
+}
+
+void Stop() {
+  digitalWrite(MR1, LOW); digitalWrite(MR2, LOW);
+  digitalWrite(ML1, LOW); digitalWrite(ML2, LOW);
+}
+
+// ---------------- Main Loop ----------------
+void loop() {
+  // -------- Bluetooth Control ----------
+  if (SerialBT.available()) {
+    receivedChar = (char)SerialBT.read();
+    if (receivedChar == 'F') Forward();
+    if (receivedChar == 'G') Backward();
+    if (receivedChar == 'L') Left();
+    if (receivedChar == 'R') Right();
+    if (receivedChar == 'S') Stop();
+  }
+
+  // -------- Sensor Readings ----------
+  sensorState = digitalRead(sensorPin);
+  gasValue = analogRead(gasPin);
+
+  // Danger LED
+  if (sensorState == HIGH || gasValue > gasThreshold) {
+    digitalWrite(redLed, HIGH);
+    digitalWrite(greenLed, LOW);
+    Stop();
+  } else {
+    digitalWrite(redLed, LOW);
+    digitalWrite(greenLed, HIGH);
+  }
+
+  // -------- Web Server ----------
+  WiFiClient client = server.available();
+  if (client) {
+    String request = client.readStringUntil('\r');
+    client.flush();
+
+    if (request.indexOf("/sensor") != -1) {
+      String status = "";
+      if (sensorState == HIGH && gasValue > gasThreshold) status = "⚠ LANDMINE & POISON GAS PRESENT";
+      else if (sensorState == HIGH) status = "⚠ LANDMINE IS DETECTED";
+      else if (gasValue > gasThreshold) status = "⚠ POISON GAS IS PRESENT";
+      else status = "✅ YOUR PATH IS CLEAR";
+
+      String cssClass = (sensorState == HIGH || gasValue > gasThreshold) ? "danger" : "safe";
+
+      client.println("HTTP/1.1 200 OK");
+      client.println("Content-Type: application/json");
+      client.println("Connection: close");
+      client.println();
+      client.print("{\"status\":\"");
+      client.print(status);
+      client.print("\",\"class\":\"");
+      client.print(cssClass);
+      client.print("\",\"landmine\":");
+      client.print(sensorState == HIGH ? "true" : "false");
+      client.println("}");
+      client.stop();
+      return;
+    }
+
+    // -------- HTML + MAP Page --------
+    client.println("HTTP/1.1 200 OK");
+    client.println("Content-Type: text/html");
+    client.println("Connection: close");
+    client.println();
+    client.println("<!DOCTYPE html><html>");
+    client.println("<head>");
+    client.println("<title>Army Surveillance Robot</title>");
+    client.println("<meta name='viewport' content='width=device-width, initial-scale=1.0'>");
+    client.println("<link rel='stylesheet' href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'/>");
+    client.println("<style>");
+    client.println("body { font-family: Arial; text-align: center; margin: 20px; }");
+    client.println("h1 { color: black; }");
+    client.println(".status { font-size: 24px; font-weight: bold; }");
+    client.println(".safe { color: green; }");
+    client.println(".danger { color: red; }");
+    client.println("#map { height: 400px; width: 100%; max-width: 600px; margin: auto; border: 2px solid #ccc; }");
+    client.println("</style>");
+    client.println("</head>");
+    client.println("<body>");
+    client.println("<h1>ARMY SURVEILLANCE ROBOT</h1>");
+    client.println("<p class='status safe' id='status'>Loading...</p>");
+    client.println("<div id='map'></div>");
+
+    client.println("<script src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'></script>");
+    client.println("<script>");
+    client.println("var map = L.map('map').setView([11.06771, 77.09458], 17);");
+    client.println("L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{ maxZoom: 19 }).addTo(map);");
+    client.println("var circle = null;");
+    client.println("function updateStatus(){");
+    client.println(" fetch('/sensor').then(res=>res.json()).then(data=>{");
+    client.println("  const statusEl = document.getElementById('status');");
+    client.println("  statusEl.innerText = data.status;");
+    client.println("  statusEl.className = 'status ' + data.class;");
+    client.println("  if(data.landmine){ if(!circle){");
+    client.println("    circle = L.circle([11.06771,77.09458],{color:'red',fillColor:'#f03',fillOpacity:0.5,radius:20}).addTo(map);");
+    client.println("    circle.bindPopup('Landmine Detected at PSG iTech, Neelambur').openPopup();");
+    client.println("  }} else { if(circle){ map.removeLayer(circle); circle=null; }}");
+    client.println(" }); }");
+    client.println("setInterval(updateStatus,500); updateStatus();");
+    client.println("</script>");
+    client.println("</body></html>");
+    client.stop();
+  }
+}
